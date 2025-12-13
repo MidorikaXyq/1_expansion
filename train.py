@@ -75,6 +75,7 @@ def main():
                                 commit_with_acceptance=bool(args.commit_with_acceptance),
                                 enable_expansion=cfg.enable_expansion,
                                 enable_compacting=cfg.enable_compacting,
+                                sleep_interval_steps=cfg.sleep_every_steps,
                                 tracker=tracker,  # <<< 新增
                                 sat_qI=0.7, sat_qG=0.7)  # <<< 新增（观测阈值）
 

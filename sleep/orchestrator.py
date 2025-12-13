@@ -25,6 +25,7 @@ class SleepOrchestrator:
                  base_sleep_lr: float = 0.02,
                  sleep_weight_decay: float = 5e-4,
                  sleep_lr_decay: float = 0.5,
+                 sleep_interval_steps: int = 5000,
                  tracker: Optional[SaturationTracker] = None,   # <<< 新增
                  sat_qI: float = 0.7,                            # <<< 新增（观测阈值）
                  sat_qG: float = 0.7                             # <<< 新增（观测阈值）
@@ -48,6 +49,7 @@ class SleepOrchestrator:
         self.base_sleep_lr = base_sleep_lr
         self.sleep_weight_decay = sleep_weight_decay
         self.sleep_lr_decay = sleep_lr_decay
+        self.sleep_interval_steps = int(sleep_interval_steps)
 
         self.tracker = tracker
         self.sat_qI = float(sat_qI)
@@ -203,21 +205,51 @@ class SleepOrchestrator:
         # <<< 4) 新增：双指标四象限观测日志（不触发任何动作）
         sat_rows = []
         if self.tracker is not None:
-            for layer_idx, s in self.tracker.summarize(self.model, qI=self.sat_qI, qG=self.sat_qG):
-                self._log(
-                    f"[SAT] L{layer_idx}: "
-                    f"HI&HG={s.hiI_hiG:.2f}, HI&LG={s.hiI_loG:.2f}, "
-                    f"LI&HG={s.loI_hiG:.2f}, LI&LG={s.loI_loG:.2f}, "
-                    f"pressure={s.pressure:.2f}"
+            sat_rows = []
+            if self.tracker is not None:
+                # (1) 四象限观测（用于解释/调度，不用于触发）
+                for layer_idx, s in self.tracker.summarize_quads(self.model, qI=self.sat_qI, qG=self.sat_qG):
+                    self._log(
+                        f"[SAT] L{layer_idx}: "
+                        f"HI&HG={s.hiI_hiG:.2f}, HI&LG={s.hiI_loG:.2f}, "
+                        f"LI&HG={s.loI_hiG:.2f}, LI&LG={s.loI_loG:.2f}, "
+                        f"pressure={s.pressure:.2f}"
+                    )
+                    sat_rows.append({
+                        "layer": layer_idx,
+                        "hiI_hiG": s.hiI_hiG,
+                        "hiI_loG": s.hiI_loG,
+                        "loI_hiG": s.loI_hiG,
+                        "loI_loG": s.loI_loG,
+                        "pressure": s.pressure,
+                    })
+
+                # (2) 稳定度量 + multiplier 计算（Step-1: 只打印，不施加）
+                seen = int(getattr(self.buffer, "seen", 0))
+                self.tracker.update_stable_metrics(self.model, qI=self.sat_qI, qG=self.sat_qG, ema_beta=0.25)
+                self.tracker.recompute_multipliers(
+                    self.model,
+                    qI=self.sat_qI,
+                    qG=self.sat_qG,
+                    seen=seen,
+                    horizon_steps=self.sleep_interval_steps,
+                    protect_min_hi_lg=0.10,
+                    protect_min_hi_hg=0.50,
+                    boost_loi_hg=1.15,
+                    boost_idle_max=3.0,
+                    clip=(0.05, 3.0),
                 )
-                sat_rows.append({
-                    "layer": layer_idx,
-                    "hiI_hiG": s.hiI_hiG,
-                    "hiI_loG": s.hiI_loG,
-                    "loI_hiG": s.loI_hiG,
-                    "loI_loG": s.loI_loG,
-                    "pressure": s.pressure,
-                })
+                blocks = getattr(self.model, "blocks", [])
+                for li in range(len(blocks)):
+                    self._log(self.tracker.debug_layer_report(
+                        li,
+                        seen=seen,
+                        horizon_steps=self.sleep_interval_steps,
+                        qI=self.sat_qI,
+                        qG=self.sat_qG,
+                        topk=4,
+                        print_full=True,
+                    ))
 
         # —— 如果扩张关闭：不做扩张 ——（原逻辑不变）
         if not self.enable_expansion:
