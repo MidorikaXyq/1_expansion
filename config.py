@@ -12,7 +12,7 @@ class Config:
     c1: int = 24
     c2: int = 48
     c3: int = 96
-    num_classes: int = 10
+    num_classes: int = 100
 
     # train
     lr: float = 0.05
@@ -23,11 +23,12 @@ class Config:
     use_derpp: bool = True
 
     # sleep
-    sleep_every_steps: int = 10000
+    min_sleep_steps: int = 10000
+    sleep_every_steps: int = 5000
     compress_pct: float = 20.0
     expand_topk: int = 1
     expand_delta: int = 16
-    ft_steps: int = 300
+    ft_steps: int = 150
     accept_eps: float = 0.004  # +0.4% Acc
     accept_tau: float = 0.8
     # expansion master switch

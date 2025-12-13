@@ -8,14 +8,15 @@ from tqdm import tqdm
 
 from config import Config
 from models.smallcnn import SmallCNN
-from stream.data_build import build_cifar10, StreamLoader
+from stream.data_build import build_cifar10, build_cifar100, StreamLoader
 from replay.buffer import ReplayBuffer
 from awake.trainer import AwakeTrainer
 from sleep.orchestrator import SleepOrchestrator
 from utils.logging import Logger
+from sleep.saturation import SaturationTracker
 
 def build_val_loader(root="./dataset", batch_size=256):
-    ds_test = build_cifar10(root=root, train=False)
+    ds_test = build_cifar100(root=root, train=False)
     return DataLoader(ds_test, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
 
 def main():
@@ -38,7 +39,8 @@ def main():
     print(device)
 
     # stream
-    ds = build_cifar10(root=cfg.data_root, train=True)
+    ds = build_cifar100(root=cfg.data_root, train=True)
+    print("DATASET =", type(ds), "num_classes =", len(getattr(ds, "classes", [])))
     stream = StreamLoader(ds, batch_size=cfg.batch_size, class_inc=cfg.class_incremental, shuffle=True)
     val_loader = build_val_loader(cfg.data_root, batch_size=256)
 
@@ -51,12 +53,15 @@ def main():
     # replay
     buffer = ReplayBuffer(capacity=cfg.buffer_size, num_classes=cfg.num_classes, device=device)
 
+    tracker = SaturationTracker(ema=0.99)
+
     # trainer
     trainer = AwakeTrainer(model, opt, buffer, device=device,
-                           use_derpp=cfg.use_derpp, alpha=0.5, beta=0.5)
+                           use_derpp=cfg.use_derpp, alpha=0.5, beta=0.5,
+                           tracker=tracker, track_g_new=True)
 
     # logger
-    logger = Logger(use_wandb=cfg.use_wandb, project="SIESTApp-CIFAR10", config=vars(cfg))
+    logger = Logger(use_wandb=cfg.use_wandb, project="SIESTApp-CIFAR100", config=vars(cfg))
     logger.watch(model)
     logger.info(f"EXPANSION ENABLED: {cfg.enable_expansion}")
     logger.info(f"COMPACTING ENABLED: {cfg.enable_compacting}")
@@ -68,9 +73,10 @@ def main():
                                 ft_steps=cfg.ft_steps,
                                 logger=logger,
                                 commit_with_acceptance=bool(args.commit_with_acceptance),
-                                enable_expansion = cfg.enable_expansion,
+                                enable_expansion=cfg.enable_expansion,
                                 enable_compacting=cfg.enable_compacting,
-                                )
+                                tracker=tracker,  # <<< 新增
+                                sat_qI=0.7, sat_qG=0.7)  # <<< 新增（观测阈值）
 
     steps = 0
     sleep_id = 0
@@ -80,6 +86,7 @@ def main():
                 desc="Online training",
                 unit="sample")
 
+    next_sleep_at = cfg.min_sleep_steps
     while not stream.finished() and steps < cfg.epochs_like_steps:
         try:
             x, y = next(stream)
@@ -107,7 +114,8 @@ def main():
             }, step=steps)
 
         # 固定 sleep 节奏
-        if steps % cfg.sleep_every_steps == 0:
+        if steps >= next_sleep_at:
+            next_sleep_at += cfg.sleep_every_steps
             sleep_id += 1
             logger.section(f"ENTER SLEEP #{sleep_id} @ seen={steps} samples")
             summary = sleeper.run(val_loader,

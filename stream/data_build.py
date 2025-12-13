@@ -24,6 +24,26 @@ def build_cifar10(root: str = "./dataset", train: bool = True):
     ds = tv.datasets.CIFAR10(root, train=train, download=True, transform=tfm)
     return ds
 
+def build_cifar100(root: str = "./dataset", train: bool = True):
+    # CIFAR-100 常用 mean/std（比 CIFAR-10 略不同）
+    mean = (0.5071, 0.4865, 0.4409)
+    std  = (0.2673, 0.2564, 0.2762)
+
+    if train:
+        tfm = T.Compose([
+            T.RandomCrop(32, padding=4),
+            T.RandomHorizontalFlip(),
+            T.ToTensor(),
+            T.Normalize(mean, std),
+        ])
+    else:
+        tfm = T.Compose([
+            T.ToTensor(),
+            T.Normalize(mean, std),
+        ])
+    ds = tv.datasets.CIFAR100(root, train=train, download=True, transform=tfm)
+    return ds
+
 class StreamLoader:
     """
     将CIFAR10变为“流”。支持：
@@ -44,7 +64,8 @@ class StreamLoader:
             # 简易class-incremental：每类5k样本，按类块顺序拼接
             labels = np.array(ds.targets) if hasattr(ds, "targets") else np.array([y for _, y in ds])
             order = []
-            for cls in range(10):
+            num_classes = int(labels.max()) + 1
+            for cls in range(num_classes):
                 idxs = np.where(labels == cls)[0]
                 self.rng.shuffle(idxs)
                 order.extend(idxs.tolist())

@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from sleep.pruning import mask_prune_by_bn_gamma
 from sleep.diagnostics import collect_activation_stats, collect_grad_stats, bn_usage, aggregate_bottleneck_score
 from sleep.expansion import propose_and_expand, short_finetune, acceptance_test
+from sleep.saturation import SaturationTracker
 
 class SleepOrchestrator:
     def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer,
@@ -18,13 +19,15 @@ class SleepOrchestrator:
                  commit_with_acceptance: bool = False,
                  enable_expansion: bool = False,
                  enable_compacting: bool = False,
-                 # ===== 新增 Sleep 相关超参 =====
                  buffer_ratio: float = 0.03,
                  min_buffer_size: int = 256,
                  max_buffer_size: Optional[int] = None,
                  base_sleep_lr: float = 0.02,
                  sleep_weight_decay: float = 5e-4,
-                 sleep_lr_decay: float = 0.5
+                 sleep_lr_decay: float = 0.5,
+                 tracker: Optional[SaturationTracker] = None,   # <<< 新增
+                 sat_qI: float = 0.7,                            # <<< 新增（观测阈值）
+                 sat_qG: float = 0.7                             # <<< 新增（观测阈值）
                  ):
         self.model = model
         self.opt = optimizer
@@ -35,16 +38,21 @@ class SleepOrchestrator:
         self.expand_delta = expand_delta
         self.ft_steps = ft_steps
         self.logger = logger
-        self.commit_with_acceptance = commit_with_acceptance  # True=先试验后commit；False=直接改当前模型
+        self.commit_with_acceptance = commit_with_acceptance
         self.enable_expansion = enable_expansion
         self.enable_compacting = enable_compacting
-        # ===== 新增 Sleep 相关属性 =====
+
         self.buffer_ratio = buffer_ratio
         self.min_buffer_size = min_buffer_size
         self.max_buffer_size = max_buffer_size
         self.base_sleep_lr = base_sleep_lr
         self.sleep_weight_decay = sleep_weight_decay
         self.sleep_lr_decay = sleep_lr_decay
+
+        self.tracker = tracker
+        self.sat_qI = float(sat_qI)
+        self.sat_qG = float(sat_qG)
+
 
     def _log(self, msg: str):
         if self.logger is not None:
@@ -109,19 +117,15 @@ class SleepOrchestrator:
 
 
     def consolidate(self, steps: int = 300, batch_size: int = 128, *args, **kwargs):
-        self._log("SLEEP: Consolidation (short replay fine-tune) ...")
-
-        # 进入 sleep 时顺便更新一下 buffer 容量（如果你没在 run 里调，可以放这里）
+        self._log("SLEEP: Consolidation (short replay fine-tune) .")
         self._maybe_resize_buffer()
 
         self.model.to(self.device)
         self.model.train()
 
-        # ==== Sleep 专用 optimizer（分层 LR） ====
         sleep_opt = self._build_sleep_optimizer()
 
         for t in range(steps):
-            # 用我们刚刚写的 class-balanced 采样
             x, y, _ = self.buffer.sample_balanced(batch_size)
             if x is None:
                 break
@@ -132,10 +136,12 @@ class SleepOrchestrator:
 
             sleep_opt.zero_grad(set_to_none=True)
             loss.backward()
-            sleep_opt.step()
 
-            # 你如果愿意，可以这里顺便打个小 log 或者更新 tqdm，但不是必须
-            # self._log(f"[SLEEP] step {t+1}/{steps}, loss={loss.item():.4f}")
+            # <<< 用 replay 的梯度更新 I_old（重要度 EMA）
+            if self.tracker is not None:
+                self.tracker.update_from_model_grads(self.model, kind="i_old")
+
+            sleep_opt.step()
 
 
     def compress(self):
@@ -175,7 +181,6 @@ class SleepOrchestrator:
         )
         self._log(f"MODE: {mode}")
 
-        # 记录原性能
         acc0, p0 = acceptance_test(self.model, val_loader, device=self.device)
         self._log(f"BASELINE: acc={acc0:.4f}, params={p0}")
 
@@ -190,11 +195,31 @@ class SleepOrchestrator:
             pruned = self.compress()
         else:
             pruned = []
-        # 3) 诊断（用一个 val batch）
+
+        # 3) 诊断（旧的瓶颈诊断还保留）
         val_batch = next(iter(val_loader))
         diag = self.diagnose(val_batch)
 
-        # —— 如果扩张关闭：**不做扩张**，记录压缩后的绩效即可 ——
+        # <<< 4) 新增：双指标四象限观测日志（不触发任何动作）
+        sat_rows = []
+        if self.tracker is not None:
+            for layer_idx, s in self.tracker.summarize(self.model, qI=self.sat_qI, qG=self.sat_qG):
+                self._log(
+                    f"[SAT] L{layer_idx}: "
+                    f"HI&HG={s.hiI_hiG:.2f}, HI&LG={s.hiI_loG:.2f}, "
+                    f"LI&HG={s.loI_hiG:.2f}, LI&LG={s.loI_loG:.2f}, "
+                    f"pressure={s.pressure:.2f}"
+                )
+                sat_rows.append({
+                    "layer": layer_idx,
+                    "hiI_hiG": s.hiI_hiG,
+                    "hiI_loG": s.hiI_loG,
+                    "loI_hiG": s.loI_hiG,
+                    "loI_loG": s.loI_loG,
+                    "pressure": s.pressure,
+                })
+
+        # —— 如果扩张关闭：不做扩张 ——（原逻辑不变）
         if not self.enable_expansion:
             acc1, p1 = acceptance_test(self.model, val_loader, device=self.device)
             delta_acc, delta_p = acc1 - acc0, p1 - p0
@@ -202,10 +227,11 @@ class SleepOrchestrator:
                 "pre_acc": acc0, "post_acc": acc1,
                 "pre_params": p0, "post_params": p1,
                 "delta_acc": delta_acc, "delta_params": delta_p,
-                "accepted": False,                      # 无扩张，无验收
+                "accepted": False,
                 "pruned_channels": pruned,
-                "expanded_layers": [],                  # 空
+                "expanded_layers": [],
                 "rank_top": diag["rank"][:3],
+                "sat": sat_rows,              # <<< 新增：把观测结果带回去（可选）
             }
 
         # —— 扩张开启：走既有流程（试验/直接应用，取决于 commit_with_acceptance） ——
@@ -240,4 +266,5 @@ class SleepOrchestrator:
             "pruned_channels": pruned,
             "expanded_layers": chosen_layers,
             "rank_top": diag["rank"][:3],
+            "sat": sat_rows,
         }

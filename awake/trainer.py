@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from replay.buffer import ReplayBuffer
+from sleep.saturation import SaturationTracker
 
 def derpp_loss(current_logits, current_y, buf_logits=None, buf_y=None, alpha=0.5, beta=0.5, T=1.0):
     """
@@ -28,7 +29,9 @@ def kd_logit_mse(p_old: torch.Tensor, logits_new: torch.Tensor):
 class AwakeTrainer:
     def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer,
                  buffer: ReplayBuffer, device: str = "cuda",
-                 use_derpp: bool = True, alpha: float = 0.5, beta: float = 0.5):
+                 use_derpp: bool = True, alpha: float = 0.5, beta: float = 0.5,
+                 tracker: Optional[SaturationTracker] = None,   # <<< 新增
+                 track_g_new: bool = True):                     # <<< 新增
         self.model = model
         self.opt = optimizer
         self.buffer = buffer
@@ -36,6 +39,8 @@ class AwakeTrainer:
         self.use_derpp = use_derpp
         self.alpha = alpha
         self.beta = beta
+        self.tracker = tracker
+        self.track_g_new = track_g_new
 
     def step(self, x: torch.Tensor, y: torch.Tensor, replay_ratio: float = 1.0) -> Dict[str, float]:
         self.model.train()
@@ -48,18 +53,28 @@ class AwakeTrainer:
         if buf is not None:
             bx, by, bprobs = buf
 
-        # 前向
+        # 前向（当前流）
         logits = self.model(x)
-        loss = F.cross_entropy(logits, y)
+        loss_cur = F.cross_entropy(logits, y)
 
+        # 组装总 loss（含 replay/DER++）
+        loss = loss_cur
         if buf is not None:
             blogits = self.model(bx)
-            loss += self.alpha * F.cross_entropy(blogits, by)
+            loss = loss + self.alpha * F.cross_entropy(blogits, by)
             if self.use_derpp and bprobs is not None:
-                loss += self.beta * kd_logit_mse(bprobs, blogits)
+                loss = loss + self.beta * kd_logit_mse(bprobs, blogits)
 
-        # 反向
+        # ========= 反向 =========
         self.opt.zero_grad(set_to_none=True)
+
+        # (A) 只用当前流梯度更新 G_new（retain_graph 保留图）
+        if self.tracker is not None and self.track_g_new:
+            loss_cur.backward(retain_graph=True)
+            self.tracker.update_from_model_grads(self.model, kind="g_new")
+            self.opt.zero_grad(set_to_none=True)
+
+        # (B) 正常用总 loss 更新参数
         loss.backward()
         self.opt.step()
 
