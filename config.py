@@ -14,6 +14,15 @@ class Config:
     c3: int = 96
     num_classes: int = 100
 
+    # good cnn
+    g1: int = 32
+    g2: int = 48
+    g3: int = 64
+    g4: int = 96
+    g5: int = 128
+    g6: int = 160
+    dropout: float = 0.1
+
     # train
     lr: float = 0.05
     weight_decay: float = 5e-4
@@ -25,7 +34,6 @@ class Config:
     # sleep
     min_sleep_steps: int = 10000
     sleep_every_steps: int = 5000
-    compress_pct: float = 20.0
     expand_topk: int = 1
     expand_delta: int = 16
     ft_steps: int = 150
@@ -33,7 +41,6 @@ class Config:
     accept_tau: float = 0.8
     # expansion master switch
     enable_expansion: bool = False  # 默认关闭
-    enable_compacting: bool = False
 
     # logging
     use_wandb: bool = False

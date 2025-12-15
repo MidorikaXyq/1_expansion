@@ -4,7 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sleep.pruning import mask_prune_by_bn_gamma
 from sleep.diagnostics import collect_activation_stats, collect_grad_stats, bn_usage, aggregate_bottleneck_score
 from sleep.expansion import propose_and_expand, short_finetune, acceptance_test
 from sleep.saturation import SaturationTracker
@@ -12,13 +11,11 @@ from sleep.saturation import SaturationTracker
 class SleepOrchestrator:
     def __init__(self, model: nn.Module, optimizer: torch.optim.Optimizer,
                  replay_buffer, device: str = "cuda",
-                 compress_pct: float = 20.0,
                  expand_topk: int = 1, expand_delta: int = 16,
                  ft_steps: int = 300,
                  logger: Optional[any] = None,
                  commit_with_acceptance: bool = False,
                  enable_expansion: bool = False,
-                 enable_compacting: bool = False,
                  buffer_ratio: float = 0.03,
                  min_buffer_size: int = 256,
                  max_buffer_size: Optional[int] = None,
@@ -34,14 +31,12 @@ class SleepOrchestrator:
         self.opt = optimizer
         self.buffer = replay_buffer
         self.device = device
-        self.compress_pct = compress_pct
         self.expand_topk = expand_topk
         self.expand_delta = expand_delta
         self.ft_steps = ft_steps
         self.logger = logger
         self.commit_with_acceptance = commit_with_acceptance
         self.enable_expansion = enable_expansion
-        self.enable_compacting = enable_compacting
 
         self.buffer_ratio = buffer_ratio
         self.min_buffer_size = min_buffer_size
@@ -117,14 +112,14 @@ class SleepOrchestrator:
         )
         return opt
 
-
     def consolidate(self, steps: int = 300, batch_size: int = 128, *args, **kwargs):
         self._log("SLEEP: Consolidation (short replay fine-tune) .")
         self._maybe_resize_buffer()
 
+        sleep_seen = int(getattr(self.buffer, "seen", 0))
+
         self.model.to(self.device)
         self.model.train()
-
         sleep_opt = self._build_sleep_optimizer()
 
         for t in range(steps):
@@ -139,19 +134,34 @@ class SleepOrchestrator:
             sleep_opt.zero_grad(set_to_none=True)
             loss.backward()
 
-            # <<< 用 replay 的梯度更新 I_old（重要度 EMA）
             if self.tracker is not None:
+                # 先用未缩放的 grad 更新 I_old（避免统计被 scaling 污染）
                 self.tracker.update_from_model_grads(self.model, kind="i_old")
 
+                # 第一次 replay step 后 I_old 刚变得可用：recompute 一次，让本次 sleep 也吃到 scaling
+                if t == 0:
+                    self.tracker.recompute_multipliers(
+                        self.model,
+                        qI=self.sat_qI,
+                        qG=self.sat_qG,
+                        seen=sleep_seen,
+                        horizon_steps=self.sleep_interval_steps,
+                        protect_min_hi_lg=0.10,
+                        protect_min_hi_hg=0.50,
+                        boost_loi_hg=1.15,
+                        boost_idle_max=3.0,
+                        clip=(0.05, 3.0),
+                    )
+
+                # Step-2: sleep 内启用 per-channel scaling（这里用 d_override=1.0 => full boost）
+                self.tracker.apply_per_channel_scaling(
+                    self.model,
+                    seen=sleep_seen,
+                    d_override=1.0,
+                    scale_bn=True,
+                )
+
             sleep_opt.step()
-
-
-    def compress(self):
-        self._log(f"SLEEP: Compression via BN-gamma masking (percentile={self.compress_pct}%) ...")
-        pruned = mask_prune_by_bn_gamma(self.model, percentile=self.compress_pct)
-        total_pruned = sum(pruned.values())
-        self._log(f"SLEEP: Pruned channels (masked) total={total_pruned}")
-        return pruned
 
     def diagnose(self, val_batch):
         x, y = val_batch
@@ -178,7 +188,6 @@ class SleepOrchestrator:
     def run(self, val_loader, accept_eps=0.004, accept_tau=0.8):
         mode = (
             ("Consolidation" if True else "") +
-            (" + Compacting" if self.enable_compacting else "") +
             (" + Expansion" if self.enable_expansion else "")
         )
         self._log(f"MODE: {mode}")
@@ -192,12 +201,6 @@ class SleepOrchestrator:
         acc_cons, p_cons = acceptance_test(self.model, val_loader, device=self.device)
         self._log(f"POST-CONSOLIDATION: acc={acc_cons:.4f}, params={p_cons}")
 
-        # 2) compacting（可关）
-        if self.enable_compacting:
-            pruned = self.compress()
-        else:
-            pruned = []
-
         # 3) 诊断（旧的瓶颈诊断还保留）
         val_batch = next(iter(val_loader))
         diag = self.diagnose(val_batch)
@@ -205,51 +208,49 @@ class SleepOrchestrator:
         # <<< 4) 新增：双指标四象限观测日志（不触发任何动作）
         sat_rows = []
         if self.tracker is not None:
-            sat_rows = []
-            if self.tracker is not None:
-                # (1) 四象限观测（用于解释/调度，不用于触发）
-                for layer_idx, s in self.tracker.summarize_quads(self.model, qI=self.sat_qI, qG=self.sat_qG):
-                    self._log(
-                        f"[SAT] L{layer_idx}: "
-                        f"HI&HG={s.hiI_hiG:.2f}, HI&LG={s.hiI_loG:.2f}, "
-                        f"LI&HG={s.loI_hiG:.2f}, LI&LG={s.loI_loG:.2f}, "
-                        f"pressure={s.pressure:.2f}"
-                    )
-                    sat_rows.append({
-                        "layer": layer_idx,
-                        "hiI_hiG": s.hiI_hiG,
-                        "hiI_loG": s.hiI_loG,
-                        "loI_hiG": s.loI_hiG,
-                        "loI_loG": s.loI_loG,
-                        "pressure": s.pressure,
-                    })
+            # (1) 四象限观测（用于解释/调度，不用于触发）
+            for layer_idx, s in self.tracker.summarize_quads(self.model, qI=self.sat_qI, qG=self.sat_qG):
+                self._log(
+                    f"[SAT] L{layer_idx}: "
+                    f"HI&HG={s.hiI_hiG:.2f}, HI&LG={s.hiI_loG:.2f}, "
+                    f"LI&HG={s.loI_hiG:.2f}, LI&LG={s.loI_loG:.2f}, "
+                    f"pressure={s.pressure:.2f}"
+                )
+                sat_rows.append({
+                    "layer": layer_idx,
+                    "hiI_hiG": s.hiI_hiG,
+                    "hiI_loG": s.hiI_loG,
+                    "loI_hiG": s.loI_hiG,
+                    "loI_loG": s.loI_loG,
+                    "pressure": s.pressure,
+                })
 
-                # (2) 稳定度量 + multiplier 计算（Step-1: 只打印，不施加）
-                seen = int(getattr(self.buffer, "seen", 0))
-                self.tracker.update_stable_metrics(self.model, qI=self.sat_qI, qG=self.sat_qG, ema_beta=0.25)
-                self.tracker.recompute_multipliers(
-                    self.model,
-                    qI=self.sat_qI,
-                    qG=self.sat_qG,
+            # (2) 稳定度量 + multiplier 计算（Step-1: 只打印，不施加）
+            seen = int(getattr(self.buffer, "seen", 0))
+            self.tracker.update_stable_metrics(self.model, qI=self.sat_qI, qG=self.sat_qG, ema_beta=0.25)
+            self.tracker.recompute_multipliers(
+                self.model,
+                qI=self.sat_qI,
+                qG=self.sat_qG,
+                seen=seen,
+                horizon_steps=self.sleep_interval_steps,
+                protect_min_hi_lg=0.10,
+                protect_min_hi_hg=0.50,
+                boost_loi_hg=1.15,
+                boost_idle_max=3.0,
+                clip=(0.05, 3.0),
+            )
+            blocks = getattr(self.model, "blocks", [])
+            for li in range(len(blocks)):
+                self._log(self.tracker.debug_layer_report(
+                    li,
                     seen=seen,
                     horizon_steps=self.sleep_interval_steps,
-                    protect_min_hi_lg=0.10,
-                    protect_min_hi_hg=0.50,
-                    boost_loi_hg=1.15,
-                    boost_idle_max=3.0,
-                    clip=(0.05, 3.0),
-                )
-                blocks = getattr(self.model, "blocks", [])
-                for li in range(len(blocks)):
-                    self._log(self.tracker.debug_layer_report(
-                        li,
-                        seen=seen,
-                        horizon_steps=self.sleep_interval_steps,
-                        qI=self.sat_qI,
-                        qG=self.sat_qG,
-                        topk=4,
-                        print_full=True,
-                    ))
+                    qI=self.sat_qI,
+                    qG=self.sat_qG,
+                    topk=4,
+                    print_full=True,
+                ))
 
         # —— 如果扩张关闭：不做扩张 ——（原逻辑不变）
         if not self.enable_expansion:
@@ -260,7 +261,6 @@ class SleepOrchestrator:
                 "pre_params": p0, "post_params": p1,
                 "delta_acc": delta_acc, "delta_params": delta_p,
                 "accepted": False,
-                "pruned_channels": pruned,
                 "expanded_layers": [],
                 "rank_top": diag["rank"][:3],
                 "sat": sat_rows,              # <<< 新增：把观测结果带回去（可选）
@@ -295,7 +295,6 @@ class SleepOrchestrator:
             "pre_params": p0, "post_params": p1,
             "delta_acc": delta_acc, "delta_params": delta_p,
             "accepted": accept,
-            "pruned_channels": pruned,
             "expanded_layers": chosen_layers,
             "rank_top": diag["rank"][:3],
             "sat": sat_rows,

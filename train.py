@@ -8,7 +8,8 @@ from tqdm import tqdm
 
 from config import Config
 from models.smallcnn import SmallCNN
-from stream.data_build import build_cifar10, build_cifar100, StreamLoader
+from models.goodcnn import GoodCNN
+from stream.data_build import build_cifar100, StreamLoader
 from replay.buffer import ReplayBuffer
 from awake.trainer import AwakeTrainer
 from sleep.orchestrator import SleepOrchestrator
@@ -26,14 +27,11 @@ def main():
                         help="Try expansion on clone and commit only if accepted.")
     parser.add_argument("--enable_expansion", action="store_true",
                         help="Enable expansion steps during Sleep.")
-    parser.add_argument("--enable_compacting", action="store_true",
-                        help="Enable compacting (compression) during Sleep.")
     args = parser.parse_args()
 
     cfg = Config()
     cfg.use_wandb = bool(args.use_wandb)
     cfg.enable_expansion = bool(args.enable_expansion)
-    cfg.enable_compacting = bool(args.enable_compacting)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(device)
@@ -45,7 +43,8 @@ def main():
     val_loader = build_val_loader(cfg.data_root, batch_size=256)
 
     # model
-    model = SmallCNN(c1=cfg.c1, c2=cfg.c2, c3=cfg.c3, num_classes=cfg.num_classes).to(device)
+    # model = SmallCNN(c1=cfg.c1, c2=cfg.c2, c3=cfg.c3, num_classes=cfg.num_classes).to(device)
+    model = GoodCNN(c1=cfg.g1, c2=cfg.g2, c3=cfg.g3, c4=cfg.g4, c5=cfg.g5, c6=cfg.g6, dropout=cfg.dropout, num_classes=cfg.num_classes).to(device)
 
     # opt
     opt = optim.SGD(model.parameters(), lr=cfg.lr, momentum=0.9, weight_decay=cfg.weight_decay)
@@ -64,17 +63,14 @@ def main():
     logger = Logger(use_wandb=cfg.use_wandb, project="SIESTApp-CIFAR100", config=vars(cfg))
     logger.watch(model)
     logger.info(f"EXPANSION ENABLED: {cfg.enable_expansion}")
-    logger.info(f"COMPACTING ENABLED: {cfg.enable_compacting}")
 
     # sleep orchestrator（带 logger）
     sleeper = SleepOrchestrator(model, opt, buffer, device=device,
-                                compress_pct=cfg.compress_pct,
                                 expand_topk=cfg.expand_topk, expand_delta=cfg.expand_delta,
                                 ft_steps=cfg.ft_steps,
                                 logger=logger,
                                 commit_with_acceptance=bool(args.commit_with_acceptance),
                                 enable_expansion=cfg.enable_expansion,
-                                enable_compacting=cfg.enable_compacting,
                                 sleep_interval_steps=cfg.sleep_every_steps,
                                 tracker=tracker,  # <<< 新增
                                 sat_qI=0.7, sat_qG=0.7)  # <<< 新增（观测阈值）

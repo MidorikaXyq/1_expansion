@@ -6,21 +6,6 @@ import torch.nn.functional as F
 from replay.buffer import ReplayBuffer
 from sleep.saturation import SaturationTracker
 
-def derpp_loss(current_logits, current_y, buf_logits=None, buf_y=None, alpha=0.5, beta=0.5, T=1.0):
-    """
-    DER++近似实现：
-    - 当前样本：CE
-    - 回放样本：CE(buf) + KD(buf_probs || current_logits)
-    """
-    loss = F.cross_entropy(current_logits, current_y)
-    if buf_y is not None:
-        loss += alpha * F.cross_entropy(buf_logits, buf_y)
-    if buf_logits is not None:
-        with torch.no_grad():
-            # 使用缓冲中存过的概率作为teacher；若缓冲未存，就跳过此项
-            pass
-    return loss
-
 def kd_logit_mse(p_old: torch.Tensor, logits_new: torch.Tensor):
     # 用MSE对齐概率分布（DER++常用）
     p_new = F.softmax(logits_new, dim=-1)
@@ -80,7 +65,7 @@ class AwakeTrainer:
 
         # 更新缓冲区（存概率）
         with torch.no_grad():
-            probs = F.softmax(self.model(x), dim=-1)
+            probs = F.softmax(logits.detach(), dim=-1)
             self.buffer.add_batch(x.detach().cpu(), y.detach().cpu(), probs.detach().cpu())
 
         # 统计

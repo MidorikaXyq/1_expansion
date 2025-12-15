@@ -22,12 +22,11 @@ class QuadStats:
 
 @dataclass
 class LayerStableMetrics:
-    """Stable continuous metrics for expansion triggering (A/B/C in the plan)."""
-
+    """Stable continuous metrics for expansion triggering."""
     P: float
-    S: float
+    F: float  # free/idle capacity (soft LO-I & LO-G share)
     P_ema: float
-    S_ema: float
+    F_ema: float
 
 
 class SaturationTracker:
@@ -54,7 +53,7 @@ class SaturationTracker:
 
         # stable continuous metrics (episode-level EMA updated in sleep)
         self.p_ema: Dict[int, float] = {}
-        self.s_ema: Dict[int, float] = {}
+        self.f_ema: Dict[int, float] = {}
         self._ps_updates: int = 0
 
         # per-neuron multipliers computed at sleep end
@@ -140,7 +139,7 @@ class SaturationTracker:
         return ranks / float(n - 1)
 
     @torch.no_grad()
-    def _aligned_layer(self, layer_idx: int, use_log: bool = True) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    def _aligned_layer(self, layer_idx: int) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         I = self.i_old.get(layer_idx, None)
         G = self.g_new.get(layer_idx, None)
         if I is None or G is None:
@@ -150,19 +149,18 @@ class SaturationTracker:
             return None
         I = I[:m]
         G = G[:m]
-
-        if use_log:
-            I = torch.log(I + self.eps)
-            G = torch.log(G + self.eps)
         return I, G
 
     @torch.no_grad()
     def layer_continuous(self, layer_idx: int, qI: float = 0.7, qG: float = 0.7, use_log: bool = True):
-        """Return normalized (I_hat, G_hat) in [0,1] + HI/LO masks + continuous P,S."""
-        aligned = self._aligned_layer(layer_idx, use_log=use_log)
+        aligned = self._aligned_layer(layer_idx)
         if aligned is None:
             return None
         I, G = aligned
+        if use_log:
+            I = torch.log(I + 1e-12)
+            G = torch.log(G + 1e-12)
+
         I_hat = self._rank_normalize(I)
         G_hat = self._rank_normalize(G)
 
@@ -170,34 +168,35 @@ class SaturationTracker:
         hiG = G_hat >= float(qG)
 
         P = float((I_hat * G_hat).mean().item())
-        S = float(((1.0 - I_hat) * (1.0 - G_hat)).mean().item())
-        return I_hat, G_hat, hiI, hiG, P, S
+
+        # NEW: free capacity = soft(lowI)*soft(lowG)
+        tI_low = float(1.0 - qI)
+        tG_low = float(1.0 - qG)
+        tau = 0.08  # rank-space smoothness
+        lowI_soft = torch.sigmoid((tI_low - I_hat) / tau)
+        lowG_soft = torch.sigmoid((tG_low - G_hat) / tau)
+        F = float((lowI_soft * lowG_soft).mean().item())
+
+        return I_hat, G_hat, hiI, hiG, P, F
 
     @torch.no_grad()
-    def update_stable_metrics(self, model: nn.Module, qI: float = 0.7, qG: float = 0.7, ema_beta: float = 0.25) -> Dict[int, LayerStableMetrics]:
-        """Update per-layer episode EMA for (P,S). Call once per sleep."""
-        blocks = getattr(model, "blocks", None)
-        if blocks is None:
-            return {}
-
-        out: Dict[int, LayerStableMetrics] = {}
+    def update_stable_metrics(self, model: nn.Module, qI: float = 0.7, qG: float = 0.7, ema_beta: float = 0.25):
+        blocks = getattr(model, "blocks", [])
+        out = {}
         for i in range(len(blocks)):
             res = self.layer_continuous(i, qI=qI, qG=qG)
             if res is None:
                 continue
-            _, _, _, _, P, S = res
+            _, _, _, _, P, F = res
 
-            if i not in self.p_ema:
-                self.p_ema[i] = P
-                self.s_ema[i] = S
-            else:
-                b = float(ema_beta)
-                self.p_ema[i] = (1.0 - b) * self.p_ema[i] + b * P
-                self.s_ema[i] = (1.0 - b) * self.s_ema[i] + b * S
+            p_prev = self.p_ema.get(i, P)
+            f_prev = self.f_ema.get(i, F)
+            p_new = (1.0 - ema_beta) * p_prev + ema_beta * P
+            f_new = (1.0 - ema_beta) * f_prev + ema_beta * F
+            self.p_ema[i] = float(p_new)
+            self.f_ema[i] = float(f_new)
 
-            out[i] = LayerStableMetrics(P=P, S=S, P_ema=self.p_ema[i], S_ema=self.s_ema[i])
-
-        self._ps_updates += 1
+            out[i] = LayerStableMetrics(P=P, F=F, P_ema=float(p_new), F_ema=float(f_new))
         return out
 
     # ------------------------- multiplier computation (step-1 only) -------------------------
@@ -265,7 +264,7 @@ class SaturationTracker:
                 slack = (1.0 - I_hat) * (1.0 - G_hat)  # in [0,1]
                 m_boost[mask_loI_loG] = 1.0 + (float(boost_idle_max) - 1.0) * slack[mask_loI_loG]
 
-            lo, hi = float(clip[0]), float(clip[1])
+            lo, hi = max(float(clip[0]), 0.5), float(clip[1])
             m_prot = m_prot.clamp(lo, 1.0)
             m_boost = m_boost.clamp(1.0, hi)
 
@@ -303,6 +302,72 @@ class SaturationTracker:
             return None
         d = self.decay_factor(seen, mode=mode)
         return mp * (1.0 + (mb - 1.0) * d)
+
+    @torch.no_grad()
+    def apply_per_channel_scaling(
+            self,
+            model: nn.Module,
+            *,
+            seen: int,
+            d_override: Optional[float] = None,
+            mode: str = "cosine",
+            scale_bn: bool = True,
+    ) -> None:
+        """Multiply grads by per-channel multipliers (Conv out-channels + optional BN gamma/beta)."""
+        blocks = getattr(model, "blocks", None)
+        if blocks is None:
+            return
+
+        for i, b in enumerate(blocks):
+            mp = self.m_protect.get(i, None)
+            mb = self.m_boost.get(i, None)
+            if mp is None or mb is None:
+                continue
+
+            if d_override is None:
+                m = self.current_multiplier(i, seen=seen, mode=mode)
+                if m is None:
+                    continue
+            else:
+                d = float(d_override)
+                m = mp * (1.0 + (mb - 1.0) * d)
+
+            conv = getattr(b, "conv", None)
+            if conv is not None and getattr(conv, "weight", None) is not None and conv.weight.grad is not None:
+                C_out = int(conv.weight.grad.shape[0])
+                m_use = m
+                if int(m.numel()) != C_out:
+                    # expansion 可能改变通道数：没有统计的新通道默认 multiplier=1
+                    if int(m.numel()) > C_out:
+                        m_use = m[:C_out]
+                    else:
+                        m_use = torch.ones(C_out, device=m.device, dtype=m.dtype)
+                        m_use[: int(m.numel())] = m
+                conv.weight.grad.mul_(m_use.to(conv.weight.grad.dtype).view(-1, 1, 1, 1))
+
+            if scale_bn:
+                bn = getattr(b, "bn", None)
+                if bn is not None:
+                    if getattr(bn, "weight", None) is not None and bn.weight.grad is not None:
+                        C = int(bn.weight.grad.shape[0])
+                        m_use = m
+                        if int(m.numel()) != C:
+                            if int(m.numel()) > C:
+                                m_use = m[:C]
+                            else:
+                                m_use = torch.ones(C, device=m.device, dtype=m.dtype)
+                                m_use[: int(m.numel())] = m
+                        bn.weight.grad.mul_(m_use.to(bn.weight.grad.dtype))
+                    if getattr(bn, "bias", None) is not None and bn.bias.grad is not None:
+                        C = int(bn.bias.grad.shape[0])
+                        m_use = m
+                        if int(m.numel()) != C:
+                            if int(m.numel()) > C:
+                                m_use = m[:C]
+                            else:
+                                m_use = torch.ones(C, device=m.device, dtype=m.dtype)
+                                m_use[: int(m.numel())] = m
+                        bn.bias.grad.mul_(m_use.to(bn.bias.grad.dtype))
 
     @torch.no_grad()
     def quad_stats_normalized(self, layer_idx: int, qI: float = 0.7, qG: float = 0.7) -> Optional[QuadStats]:
@@ -381,7 +446,7 @@ class SaturationTracker:
             )
 
         p = self.p_ema.get(layer_idx, None)
-        s = self.s_ema.get(layer_idx, None)
+        s = self.f_ema.get(layer_idx, None)
         res = self.layer_continuous(layer_idx, qI=qI, qG=qG)
         if res is not None:
             _, _, _, _, P, S = res
