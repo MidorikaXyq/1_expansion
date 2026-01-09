@@ -42,5 +42,18 @@ class Config:
     # expansion master switch
     enable_expansion: bool = False  # 默认关闭
 
+    # --- Expansion trigger (new) ---
+    exp_trigger_enabled: bool = True
+    exp_trigger_min_seen: int = 2048
+    exp_trigger_min_buffer_len: int = 256
+    exp_trigger_p_thr: float = 0.35
+    exp_trigger_f_thr: float = 0.20
+    exp_trigger_patience: int = 2
+    exp_trigger_cooldown_sleeps: int = 1
+    exp_trigger_score_abs: float = 1.25
+    exp_trigger_score_z: float = 0.75
+    exp_trigger_candidate_topm: int = 3
+    exp_trigger_allow_rank_only: bool = True
+
     # logging
     use_wandb: bool = False

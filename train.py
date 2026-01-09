@@ -73,7 +73,21 @@ def main():
                                 enable_expansion=cfg.enable_expansion,
                                 sleep_interval_steps=cfg.sleep_every_steps,
                                 tracker=tracker,  # <<< 新增
-                                sat_qI=0.7, sat_qG=0.7)  # <<< 新增（观测阈值）
+                                sat_qI=0.7, sat_qG=0.7,
+                                # --- NEW: expansion trigger ---
+                                exp_trigger_enabled=cfg.exp_trigger_enabled,
+                                exp_trigger_min_seen=cfg.exp_trigger_min_seen,
+                                exp_trigger_min_buffer_len=cfg.exp_trigger_min_buffer_len,
+                                exp_trigger_p_thr=cfg.exp_trigger_p_thr,
+                                exp_trigger_f_thr=cfg.exp_trigger_f_thr,
+                                exp_trigger_patience=cfg.exp_trigger_patience,
+                                exp_trigger_cooldown_sleeps=cfg.exp_trigger_cooldown_sleeps,
+                                exp_trigger_score_abs=cfg.exp_trigger_score_abs,
+                                exp_trigger_score_z=cfg.exp_trigger_score_z,
+                                exp_trigger_candidate_topm=cfg.exp_trigger_candidate_topm,
+                                exp_trigger_allow_rank_only=cfg.exp_trigger_allow_rank_only,
+                                enable_saturation=True
+                                )  # <<< 新增（观测阈值）
 
     steps = 0
     sleep_id = 0

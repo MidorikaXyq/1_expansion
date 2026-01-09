@@ -28,6 +28,7 @@ class SmallCNN(nn.Module):
         ])
         self.pool = nn.MaxPool2d(2)
         self.classifier = nn.Linear(c3, num_classes)
+        print("this is SmallCNN")
 
     def forward(self, x):
         x = self.blocks[0](x)

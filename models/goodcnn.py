@@ -51,6 +51,7 @@ class GoodCNN(nn.Module):
         self.pool = nn.MaxPool2d(2)
         self.dropout = nn.Dropout(p=dropout) if dropout and dropout > 0 else nn.Identity()
         self.classifier = nn.Linear(c6, num_classes)
+        print("This is Good CNN")
 
     def forward(self, x):
         # stage 1
